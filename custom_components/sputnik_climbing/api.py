@@ -9,6 +9,8 @@ from urllib3.util.retry import Retry
 BASE_URL = "https://sputnikclimbing.deporsite.net"
 AJAX_URL = f"{BASE_URL}/ajax/TInnova_v2/Listado_OcupacionAforo/llamadaAjax/obtenerOcupacion"
 TIMEOUT_SECONDS = 15
+# Pages that render the CSRF token needed by the occupancy query, tried in order
+BOOTSTRAP_PAGES = ("aforo-guindalera", "aforo-alcobendas", "aforo-legazpi")
 
 
 def _new_session() -> requests.Session:
@@ -32,21 +34,44 @@ def _new_session() -> requests.Session:
 class SputnikClimbingAPI:
     """Fetches current occupancy data from Sputnik climbing centers."""
 
+    @staticmethod
+    def _get_csrf_token(session: requests.Session) -> str | None:
+        """Get a CSRF token (and session cookie) from any center's occupancy page.
+
+        Any of these pages works for the all-centers occupancy query. One of them
+        can start failing on its own (aforo-legazpi began returning 500 while still
+        rendering a valid token), so the status code is ignored and the first page
+        that contains a token is used.
+        """
+        last_error: Exception | None = None
+        for page_path in BOOTSTRAP_PAGES:
+            try:
+                page = session.get(f"{BASE_URL}/{page_path}", timeout=TIMEOUT_SECONDS)
+            except requests.RequestException as err:
+                last_error = err
+                continue
+            csrf = re.search(r'csrf-token" content="([^"]+)"', page.text)
+            if csrf:
+                return csrf.group(1)
+            last_error = requests.HTTPError(
+                f"No CSRF token in {page_path} (HTTP {page.status_code})"
+            )
+        if last_error is not None:
+            raise last_error
+        return None
+
     def get_occupancy(self) -> dict | None:
         """Fetch occupancy data for all Sputnik climbing centers."""
         with _new_session() as session:
-            # Get CSRF token from page (also sets the session cookie)
-            page = session.get(f"{BASE_URL}/aforo-legazpi", timeout=TIMEOUT_SECONDS)
-            page.raise_for_status()
-            csrf = re.search(r'csrf-token" content="([^"]+)"', page.text)
-            if not csrf:
+            token = self._get_csrf_token(session)
+            if token is None:
                 return None
 
             # Fetch occupancy data
             resp = session.post(
                 AJAX_URL,
                 headers={
-                    "X-CSRF-TOKEN": csrf.group(1),
+                    "X-CSRF-TOKEN": token,
                     "X-Requested-With": "XMLHttpRequest",
                 },
                 timeout=TIMEOUT_SECONDS,
